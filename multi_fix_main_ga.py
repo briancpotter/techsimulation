@@ -10,43 +10,19 @@ from datetime import datetime
 from target_functions import TARGET_FUNCTIONS, get_io_distribution
 from typing import Dict, List, Tuple, Optional, Set, Any, Union
 
-# Global bitset cache for preprocessed data
+# Global caches for preprocessed data
 BITSET_CACHE = {
-    'target_functions': {},  # func_name -> {'inputs': int, 'outputs': List[int], 'bitsets': List[int]}
-    'primitives': {},        # primitive_id -> {'inputs': int, 'outputs': List[int], 'bitsets': List[int]}
+    'target_functions': {},  # func_name -> {'inputs': int, 'outputs': int, 'bitsets': List[int]}
+    'primitives': {},        # primitive_id -> {'inputs': int, 'outputs': int, 'bitsets': List[int]}
+    'io_mapping': {},        # (inputs, outputs) -> [func_name1, func_name2, ...]
     'max_inputs': 0
 }
 
-# --- snapshot creation in the parent ---
-def freeze_pool(tech_pool):
-    snap = {}
-    merged = {**tech_pool.archived, **tech_pool.technologies}
-    for tid, c in merged.items():
-        # store minimal info needed in workers
-        snap[tid] = {
-            'num_inputs': c.num_inputs,
-            'num_outputs': c.num_outputs,
-            'lut': to_lut(c.truth_table, c.num_inputs, c.num_outputs) if c.truth_table else None
-        }
-    return snap
+# Cost cache with invalidation
+COST_CACHE = {}  # tech_id -> cost
 
-# --- worker globals ---
-_SNAP = None
-_IO_DIST = None
-_TARGETS = None  # your preprocessed target bitsets if you want them here
-
-def _init_worker(snapshot, io_distribution, targets_cache):
-    global _SNAP, _IO_DIST, _TARGETS
-    _SNAP = snapshot
-    _IO_DIST = io_distribution
-    _TARGETS = targets_cache  # e.g., BITSET_CACHE['target_functions']
-
-# helper: inputs/outputs for a tech_id from snapshot
-def _tech_io(tech_id):
-    if tech_id in PRIMITIVES:
-        return PRIMITIVES[tech_id]['inputs'], PRIMITIVES[tech_id]['outputs']
-    d = _SNAP[tech_id]
-    return d['num_inputs'], d['num_outputs']
+# Batched logging system
+LOG_BATCH = []  # List of (tech_filename, func_name, circuit, generation, match_percentage)
 
 
 def bit_inputs(n: int):
@@ -96,6 +72,14 @@ def apply_lut_bitset(in_cols, lut, m, FULL):
                 outs[q] |= mask
     return outs
 
+def invalidate_cost_cache(tech_id: Optional[int] = None) -> None:
+    """Invalidate cost cache for specific tech_id or all if None"""
+    global COST_CACHE
+    if tech_id is None:
+        COST_CACHE.clear()
+    else:
+        COST_CACHE.pop(tech_id, None)
+
 class Circuit:
     def __init__(self, genome: List[int], num_inputs: int, num_outputs: int, tech_id: Optional[int] = None):
         self.genome: List[int] = genome  # CGP representation
@@ -103,8 +87,26 @@ class Circuit:
         self.num_outputs: int = num_outputs
         self.tech_id: Optional[int] = tech_id
         self.truth_table: Optional[Dict[Tuple[int, ...], Tuple[int, ...]]] = None
+        self.bitset_truth_table: Optional[List[int]] = None  # Bitset representation for performance
         self.cost: Optional[int] = None
         self._parsed_genome: Optional[Dict[str, Any]] = None  # Cache for parsed genome
+    
+    def get_truth_table_dict(self) -> Optional[Dict[Tuple[int, ...], Tuple[int, ...]]]:
+        """Convert bitset truth table to dict format lazily (only when needed)"""
+        if self.truth_table is not None:
+            return self.truth_table
+        
+        if self.bitset_truth_table is not None:
+            # Convert bitset to dict format
+            truth_table_dict = {}
+            for pos in range(2 ** self.num_inputs):
+                input_bits = tuple((pos >> i) & 1 for i in range(self.num_inputs))
+                output_bits = tuple((col >> pos) & 1 for col in self.bitset_truth_table)
+                truth_table_dict[input_bits] = output_bits
+            self.truth_table = truth_table_dict
+            return truth_table_dict
+        
+        return None
     
     def __repr__(self) -> str:
         return f"Circuit(id={self.tech_id}, inputs={self.num_inputs}, outputs={self.num_outputs}, cost={self.cost})"
@@ -133,13 +135,21 @@ def preprocess_truth_tables_to_bitsets() -> None:
         max_inputs = max(max_inputs, prim_data['inputs'])
     
     BITSET_CACHE['max_inputs'] = max_inputs
-    max_combinations = 2 ** max_inputs
+    
+    # Build IO mapping for fast lookup
+    io_mapping = {}
     
     # Preprocess target functions
     for func_name, func_data in TARGET_FUNCTIONS.items():
         num_inputs = func_data['inputs']
         num_outputs = func_data['outputs']
         truth_table = func_data['truth_table']
+        
+        # Add to IO mapping
+        io_key = (num_inputs, num_outputs)
+        if io_key not in io_mapping:
+            io_mapping[io_key] = []
+        io_mapping[io_key].append(func_name)
         
         # Create bitsets for each output pin
         output_bitsets = []
@@ -162,6 +172,9 @@ def preprocess_truth_tables_to_bitsets() -> None:
             'outputs': num_outputs,
             'bitsets': output_bitsets
         }
+    
+    # Store IO mapping
+    BITSET_CACHE['io_mapping'] = io_mapping
     
     # Preprocess primitives
     for prim_id, prim_data in PRIMITIVES.items():
@@ -342,8 +355,9 @@ def evaluate_technology(tech_id: int, inputs: List[int], tech_pool: TechnologyPo
     
     # For complex circuits, use stored truth table
     input_tuple: Tuple[int, ...] = tuple(inputs)
-    if circuit.truth_table and input_tuple in circuit.truth_table:
-        return list(circuit.truth_table[input_tuple])
+    truth_table_dict = circuit.get_truth_table_dict()
+    if truth_table_dict and input_tuple in truth_table_dict:
+        return list(truth_table_dict[input_tuple])
     raise ValueError(f"Invalid inputs {inputs} for technology {tech_id}")
 
 def evaluate_circuit(circuit: Circuit, input_values: Tuple[int, ...], tech_pool: TechnologyPool) -> List[int]:
@@ -429,9 +443,16 @@ def generate_circuit_truth_table(circuit: Circuit, tech_pool: TechnologyPool) ->
     return truth_table
 
 def calculate_circuit_cost(circuit: Circuit, tech_pool: TechnologyPool) -> Union[int, float]:
-    """Calculate total primitive cost of a circuit recursively"""
+    """Calculate total primitive cost of a circuit recursively with caching"""
+    # Check cache first
+    if circuit.tech_id is not None and circuit.tech_id in COST_CACHE:
+        return COST_CACHE[circuit.tech_id]
+    
     if circuit.tech_id == 0:  # NAND primitive
-        return 1
+        cost = 1
+        if circuit.tech_id is not None:
+            COST_CACHE[circuit.tech_id] = cost
+        return cost
     
     total_cost: int = 0
     
@@ -460,6 +481,10 @@ def calculate_circuit_cost(circuit: Circuit, tech_pool: TechnologyPool) -> Union
             else:
                 # Technology not found in active or archived pool
                 return float('inf')
+    
+    # Cache the result
+    if circuit.tech_id is not None:
+        COST_CACHE[circuit.tech_id] = total_cost
     
     return total_cost
 
@@ -688,7 +713,8 @@ def evaluate_circuit_bitset(circuit: Circuit, tech_pool: TechnologyPool) -> Tupl
             if func_id not in lut_cache:
                 # pull from active or archived
                 c = tech_pool.technologies.get(func_id) or tech_pool.archived[func_id]
-                lut_cache[func_id] = (c.num_inputs, c.num_outputs, to_lut(c.truth_table, c.num_inputs, c.num_outputs))
+                truth_table_dict = c.get_truth_table_dict()
+                lut_cache[func_id] = (c.num_inputs, c.num_outputs, to_lut(truth_table_dict, c.num_inputs, c.num_outputs))
             _, mo, lut = lut_cache[func_id]
             cols = apply_lut_bitset(src_cols, lut, mo, FULL)
 
@@ -697,14 +723,16 @@ def evaluate_circuit_bitset(circuit: Circuit, tech_pool: TechnologyPool) -> Tupl
     # final outputs as bit-columns
     return [node_cols[node][pin] for (node, pin) in outs], n
 
-def evaluate_circuit_progressive_bitwise(circuit: Circuit, func_name: str, tech_pool: TechnologyPool, num_samples: int = LAZY_EVAL_SAMPLES) -> Tuple[float, Optional[Dict[Tuple[int, ...], Tuple[int, ...]]]]:
+def evaluate_circuit_progressive_bitwise(circuit: Circuit, func_name: str, tech_pool: TechnologyPool, num_samples: int = LAZY_EVAL_SAMPLES, bitset_cache: Optional[Dict] = None) -> Tuple[float, Optional[Dict[Tuple[int, ...], Tuple[int, ...]]]]:
     """Progressively evaluate circuit against target function using bitwise operations with early termination"""
-    if func_name not in BITSET_CACHE['target_functions']:
+    cache = bitset_cache if bitset_cache is not None else BITSET_CACHE
+    
+    if func_name not in cache['target_functions']:
         # Fallback to original method if not cached
         target_func = TARGET_FUNCTIONS[func_name]
         return evaluate_circuit_progressive(circuit, target_func['truth_table'], tech_pool, num_samples)
     
-    target_data = BITSET_CACHE['target_functions'][func_name]
+    target_data = cache['target_functions'][func_name]
     target_inputs = target_data['inputs']
     target_outputs = target_data['outputs']
     target_bitsets = target_data['bitsets']
@@ -853,6 +881,8 @@ def evaluate_circuit_progressive(circuit: Circuit, target_truth_table: Dict[Tupl
 
 def update_technology_costs(tech_pool: TechnologyPool, updated_tech_id: int) -> None:
     """Update costs of all technologies that might use the updated technology"""
+    # Invalidate cost cache for all technologies since dependencies may have changed
+    invalidate_cost_cache()
     for tech_id, circuit in tech_pool.technologies.items():
         if tech_id != updated_tech_id:
             circuit.cost = calculate_circuit_cost(circuit, tech_pool)
@@ -917,8 +947,10 @@ def can_replace_technology(old_tech_id: int, new_tech_id: int, tech_pool: Techno
         # Find what target functions this circuit matches
         for func_name, func_data in TARGET_FUNCTIONS.items():
             if (func_data['inputs'], func_data['outputs']) == (dep_circuit.num_inputs, dep_circuit.num_outputs):
-                current_match = calculate_match_percentage(dep_circuit.truth_table, func_data['truth_table'])
-                new_match = calculate_match_percentage(modified_truth_table, func_data['truth_table'])
+                current_truth_table = dep_circuit.get_truth_table_dict()
+                if current_truth_table:
+                    current_match = calculate_match_percentage(current_truth_table, func_data['truth_table'])
+                    new_match = calculate_match_percentage(modified_truth_table, func_data['truth_table'])
                 
                 if new_match < current_match or (new_match == current_match and new_cost >= old_cost):
                     return False
@@ -1008,7 +1040,7 @@ def log_generation_data(csv_filename: str, generation: int, tech_pool: Technolog
     for func_name in sorted(TARGET_FUNCTIONS.keys()):
         cost = ''
         if func_name in tech_pool.best_matches:
-            match_percentage, tech_id = tech_pool.best_matches[func_name]
+            _, tech_id = tech_pool.best_matches[func_name]
             if tech_id and tech_id in tech_pool.technologies:
                 cost = tech_pool.technologies[tech_id].cost
         row_data.append(cost)
@@ -1017,16 +1049,53 @@ def log_generation_data(csv_filename: str, generation: int, tech_pool: Technolog
         writer = csv.writer(f)
         writer.writerow(row_data)
 
-def append_technology_to_log(tech_filename, func_name, circuit, generation, match_percentage):
-    """Append a new technology to the log file for a specific function"""
-    with open(tech_filename, 'a') as f:
-        f.write(f"NEW TECHNOLOGY: {func_name} (Gen {generation})\n")
-        f.write(f"  Tech ID: {circuit.tech_id}\n")
-        f.write(f"  Cost: {circuit.cost}\n")
-        f.write(f"  Match: {match_percentage * 100:.1f}%\n")
-        f.write(f"  Inputs: {circuit.num_inputs}, Outputs: {circuit.num_outputs}\n")
-        f.write(f"  Genome: {circuit.genome}\n")
-        f.write("\n")
+def append_technology_to_log_batch(tech_filename, func_name, circuit, generation, match_percentage):
+    """Add a new technology to the log batch for later writing"""
+    global LOG_BATCH
+    LOG_BATCH.append((tech_filename, func_name, circuit, generation, match_percentage))
+
+def flush_log_batch():
+    """Write all batched log entries to files"""
+    global LOG_BATCH
+    if not LOG_BATCH:
+        return
+    
+    # Group by filename for efficient writing
+    file_entries = {}
+    for tech_filename, func_name, circuit, generation, match_percentage in LOG_BATCH:
+        if tech_filename not in file_entries:
+            file_entries[tech_filename] = []
+        
+        # Convert truth_table to dict only when logging
+        truth_table_dict = circuit.get_truth_table_dict()
+        
+        file_entries[tech_filename].append((func_name, circuit, generation, match_percentage, truth_table_dict))
+    
+    # Write to each file
+    for tech_filename, entries in file_entries.items():
+        with open(tech_filename, 'a') as f:
+            for func_name, circuit, generation, match_percentage, truth_table_dict in entries:
+                f.write(f"NEW TECHNOLOGY: {func_name} (Gen {generation})\n")
+                f.write(f"  Tech ID: {circuit.tech_id}\n")
+                f.write(f"  Cost: {circuit.cost}\n")
+                f.write(f"  Match: {match_percentage * 100:.1f}%\n")
+                f.write(f"  Inputs: {circuit.num_inputs}, Outputs: {circuit.num_outputs}\n")
+                f.write(f"  Genome: {circuit.genome}\n")
+                if truth_table_dict:
+                    f.write(f"  Truth Table: {truth_table_dict}\n")
+                f.write("\n")
+    
+    # Clear the batch
+    LOG_BATCH.clear()
+
+def append_technology_to_log(tech_filename, func_name, circuit, generation, match_percentage, print_new_tech=False):
+    """Add a new technology to log - print immediately, batch file writing"""
+    # Print immediately for real-time feedback (can be disabled for mutations which have their own printing)
+    if print_new_tech and match_percentage >= MATCH_THRESHOLD:
+        print(f"📈 NEW TECH: {func_name} {match_percentage*100:.1f}% match (Tech #{circuit.tech_id}, Cost: {circuit.cost})")
+    
+    # Batch the file writing
+    append_technology_to_log_batch(tech_filename, func_name, circuit, generation, match_percentage)
 
 def log_final_target_functions(tech_filename, tech_pool):
     """Log complete history of all target function technologies"""
@@ -1074,10 +1143,10 @@ def log_final_target_functions(tech_filename, tech_pool):
 
 def generate_candidate_circuit_worker(args):
     """Worker function for multiprocessing that takes serialized arguments"""
-    tech_pool, io_distribution = args
-    return generate_candidate_circuit(tech_pool, io_distribution)
+    tech_pool, io_distribution, bitset_cache = args
+    return generate_candidate_circuit(tech_pool, io_distribution, bitset_cache)
 
-def generate_candidate_circuit(tech_pool: TechnologyPool, io_distribution: Dict[Tuple[int, int], float]):
+def generate_candidate_circuit(tech_pool: TechnologyPool, io_distribution: Dict[Tuple[int, int], float], bitset_cache: Dict):
     circuit = generate_random_circuit(tech_pool, io_distribution)
     
     # Use progressive evaluation to find best match
@@ -1085,20 +1154,23 @@ def generate_candidate_circuit(tech_pool: TechnologyPool, io_distribution: Dict[
     best_match_percentage = 0.0
     best_truth_table = None
     
-    # Test against target functions with bitwise lazy evaluation
-    for func_name, func_data in TARGET_FUNCTIONS.items():
-        if (func_data['inputs'], func_data['outputs']) == (circuit.num_inputs, circuit.num_outputs):
-            match_percentage, truth_table = evaluate_circuit_progressive_bitwise(
-                circuit, func_name, tech_pool, LAZY_EVAL_SAMPLES
-            )
-            
-            if match_percentage > best_match_percentage:
-                best_match_percentage = match_percentage
-                best_match_func = func_name
-                best_truth_table = truth_table
+    # Use IO mapping for efficient lookup
+    io_key = (circuit.num_inputs, circuit.num_outputs)
+    compatible_functions = bitset_cache['io_mapping'].get(io_key, [])
+    
+    # Test against compatible target functions with bitwise lazy evaluation
+    for func_name in compatible_functions:
+        match_percentage, truth_table = evaluate_circuit_progressive_bitwise(
+            circuit, func_name, tech_pool, LAZY_EVAL_SAMPLES, bitset_cache
+        )
+        
+        if match_percentage > best_match_percentage:
+            best_match_percentage = match_percentage
+            best_match_func = func_name
+            best_truth_table = truth_table
 
     if best_match_func and best_match_percentage >= MATCH_THRESHOLD and best_truth_table is not None:
-        circuit.truth_table = best_truth_table
+        circuit.truth_table = best_truth_table  # Keep for compatibility
         circuit.cost = calculate_circuit_cost(circuit, tech_pool)
         circuit.best_match_func = best_match_func
         circuit.best_match_percentage = best_match_percentage
@@ -1140,7 +1212,7 @@ def main(num_generations: int = GENERATIONS) -> None:
     with ProcessPoolExecutor(max_workers=16) as pool:
         for generation in range(num_generations):
             # Create argument tuples for each worker process
-            args_list = [(tech_pool, io_distribution) for _ in range(BATCH_SIZE)]
+            args_list = [(tech_pool, io_distribution, BITSET_CACHE) for _ in range(BATCH_SIZE)]
             results = [pool.submit(generate_candidate_circuit_worker, args) for args in args_list]
 
             for future in as_completed(results):
@@ -1232,7 +1304,7 @@ def main(num_generations: int = GENERATIONS) -> None:
                         
                         # Evaluate mutated circuit using bitwise operations
                         match_percentage_mut, truth_table_mut = evaluate_circuit_progressive_bitwise(
-                            mutated_circuit, func_name, tech_pool, LAZY_EVAL_SAMPLES
+                            mutated_circuit, func_name, tech_pool, LAZY_EVAL_SAMPLES, BITSET_CACHE
                         )
                         
                         # If mutation improved the circuit, prepare it for addition
@@ -1265,11 +1337,11 @@ def main(num_generations: int = GENERATIONS) -> None:
                         tech_pool.function_history[best_match_func] = []
                     tech_pool.function_history[best_match_func].append((circuit.tech_id, circuit.cost, generation, best_match_percentage))
                     
-                    # Log new technology to file
-                    append_technology_to_log(tech_filename, best_match_func, circuit, generation, best_match_percentage)
-                    
-                    # Print mutation success
+                    # Print mutation success immediately
                     print(f"✨ Mutation improved {best_match_func}: {current_percentage*100:.1f}% → {best_match_percentage*100:.1f}% (Tech #{circuit.tech_id}, Cost: {circuit.cost})")
+                    
+                    # Log new technology to file (without duplicate printing)
+                    append_technology_to_log(tech_filename, best_match_func, circuit, generation, best_match_percentage, print_new_tech=False)
                     
                     # Check for 100% match
                     if best_match_percentage == 1.0 and best_match_func not in matched_functions:
@@ -1300,6 +1372,8 @@ def main(num_generations: int = GENERATIONS) -> None:
             # Log generation data at specified intervals
             if generation % LOG_INTERVAL == 0:
                 log_generation_data(csv_filename, generation, tech_pool)
+                # Flush log batch at same intervals as CSV logging
+                flush_log_batch()
             
             # Print status
             if generation % TERMINAL_PRINT_INTERVAL == 0:
@@ -1311,6 +1385,8 @@ def main(num_generations: int = GENERATIONS) -> None:
     
     # Final logging
     log_generation_data(csv_filename, num_generations, tech_pool)
+    # Flush any remaining log entries
+    flush_log_batch()
     log_final_target_functions(tech_filename, tech_pool)
     
     # Final summary

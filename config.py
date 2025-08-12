@@ -4,7 +4,7 @@
 COMPONENT_RANGE_MIN = 2
 COMPONENT_RANGE_MAX = 12
 BATCH_SIZE = 100
-GENERATIONS = 200000
+GENERATIONS = 20000
 
 # Evolution parameters
 MATCH_THRESHOLD = 0.5  # 50% match required to add to tech pool
