@@ -142,7 +142,7 @@ def evaluate_technology(tech_id: int, inputs: List[int], tech_pool: TechnologyPo
     raise ValueError(f"Invalid inputs {inputs} for technology {tech_id}")
 
 def evaluate_circuit(circuit: Circuit, input_values: Tuple[int, ...], tech_pool: TechnologyPool) -> List[int]:
-    """Evaluate a circuit with given input values"""
+    """Evaluate a circuit with given input values, only evaluating nodes required for outputs"""
     num_inputs: int = circuit.num_inputs
     
     # Get parsed genome data
@@ -150,7 +150,6 @@ def evaluate_circuit(circuit: Circuit, input_values: Tuple[int, ...], tech_pool:
     components: List[Tuple[int, List[Tuple[int, int]]]] = parsed_data['components']
     output_connections: List[Tuple[int, int]] = parsed_data['output_connections']
     
-    # Evaluate circuit
     # Store outputs as lists to support multi-output components
     node_values: Dict[int, List[int]] = {}
     
@@ -158,9 +157,35 @@ def evaluate_circuit(circuit: Circuit, input_values: Tuple[int, ...], tech_pool:
     for i in range(num_inputs):
         node_values[i] = [input_values[i]]
     
-    # Evaluate each component
+    # Find all nodes that are actually needed for the outputs
+    required_nodes: Set[int] = set()
+    
+    def find_required_nodes(node_id: int) -> None:
+        """Recursively find all nodes required to compute the given node"""
+        if node_id in required_nodes or node_id < num_inputs:
+            return  # Already processed or is an input
+        
+        required_nodes.add(node_id)
+        
+        # Find the component that produces this node
+        comp_idx = node_id - num_inputs
+        if 0 <= comp_idx < len(components):
+            _, input_connections = components[comp_idx]
+            # Recursively mark all input nodes as required
+            for input_node, _ in input_connections:
+                find_required_nodes(input_node)
+    
+    # Start from output connections and work backwards
+    for output_node, _ in output_connections:
+        find_required_nodes(output_node)
+    
+    # Evaluate only the required components in topological order
     for comp_idx, (func_type, input_connections) in enumerate(components):
         node_id: int = num_inputs + comp_idx
+        
+        # Skip evaluation if this node is not required
+        if node_id not in required_nodes:
+            continue
         
         # Get input values from specified pins
         input_vals: List[int] = []
