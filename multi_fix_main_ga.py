@@ -3,37 +3,39 @@ import time
 import itertools
 import csv
 import os
-from datetime import datetime
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from config import *
+from datetime import datetime
 from target_functions import TARGET_FUNCTIONS, get_io_distribution
+from typing import Dict, List, Tuple, Optional, Set, Any, Union
 
 class Circuit:
-    def __init__(self, genome, num_inputs, num_outputs, tech_id=None):
-        self.genome = genome  # CGP representation
-        self.num_inputs = num_inputs
-        self.num_outputs = num_outputs
-        self.tech_id = tech_id
-        self.truth_table = None
-        self.cost = None
-        self._parsed_genome = None  # Cache for parsed genome
+    def __init__(self, genome: List[int], num_inputs: int, num_outputs: int, tech_id: Optional[int] = None):
+        self.genome: List[int] = genome  # CGP representation
+        self.num_inputs: int = num_inputs
+        self.num_outputs: int = num_outputs
+        self.tech_id: Optional[int] = tech_id
+        self.truth_table: Optional[Dict[Tuple[int, ...], Tuple[int, ...]]] = None
+        self.cost: Optional[int] = None
+        self._parsed_genome: Optional[Dict[str, Any]] = None  # Cache for parsed genome
     
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"Circuit(id={self.tech_id}, inputs={self.num_inputs}, outputs={self.num_outputs}, cost={self.cost})"
 
 class TechnologyPool:
     def __init__(self):
-        self.technologies = {}  # tech_id -> Circuit
-        self.archived = {}  # tech_id -> Circuit
-        self.next_id = 1
-        self.function_map = {}  # (inputs, outputs) -> {func_name: tech_id}
-        self.best_matches = {}  # func_name -> (match_percentage, tech_id)
-        self.function_history = {}  # func_name -> [(tech_id, cost, generation, match_percentage)]
+        self.technologies: Dict[int, Circuit] = {}  # tech_id -> Circuit
+        self.archived: Dict[int, Circuit] = {}  # tech_id -> Circuit
+        self.next_id: int = 1
+        self.function_map: Dict[Tuple[int, int], Dict[str, int]] = {}  # (inputs, outputs) -> {func_name: tech_id}
+        self.best_matches: Dict[str, Tuple[float, Optional[int]]] = {}  # func_name -> (match_percentage, tech_id)
+        self.function_history: Dict[str, List[Tuple[int, int, int, float]]] = {}  # func_name -> [(tech_id, cost, generation, match_percentage)]
         
         # Note: NAND is handled as a primitive, not as a technology
         # Don't add NAND to tech pool to avoid duplication and self-reference
 
-def get_num_outputs_for_tech(tech_id, tech_pool):
+def get_num_outputs_for_tech(tech_id: int, tech_pool: TechnologyPool) -> int:
     """Get the number of outputs for a technology or primitive"""
     if tech_id in PRIMITIVES:
         return PRIMITIVES[tech_id]['outputs']
@@ -44,7 +46,7 @@ def get_num_outputs_for_tech(tech_id, tech_pool):
     else:
         raise ValueError(f"Unknown technology: {tech_id}")
 
-def get_num_inputs_for_tech(tech_id, tech_pool):
+def get_num_inputs_for_tech(tech_id: int, tech_pool: TechnologyPool) -> int:
     """Get the number of inputs for a technology or primitive"""
     if tech_id in PRIMITIVES:
         return PRIMITIVES[tech_id]['inputs']
@@ -55,18 +57,18 @@ def get_num_inputs_for_tech(tech_id, tech_pool):
     else:
         raise ValueError(f"Unknown technology: {tech_id}")
 
-def parse_genome(circuit, tech_pool):
+def parse_genome(circuit: Circuit, tech_pool: TechnologyPool) -> Dict[str, Any]:
     """Parse genome into structured components and connections, with caching"""
     if circuit._parsed_genome is not None:
         return circuit._parsed_genome
     
-    genome = circuit.genome
-    num_outputs = circuit.num_outputs
+    genome: List[int] = circuit.genome
+    num_outputs: int = circuit.num_outputs
     
     # Parse components
-    components = []
-    tech_ids_used = set()
-    genome_pos = 0
+    components: List[Tuple[int, List[Tuple[int, int]]]] = []
+    tech_ids_used: Set[int] = set()
+    genome_pos: int = 0
     
     while genome_pos < len(genome):
         # Check if we've reached output section
@@ -82,25 +84,25 @@ def parse_genome(circuit, tech_pool):
         num_comp_inputs = get_num_inputs_for_tech(func_type, tech_pool)
         
         # Parse input connections
-        input_connections = []
+        input_connections: List[Tuple[int, int]] = []
         for _ in range(num_comp_inputs):
-            input_node = genome[genome_pos]
-            input_pin = genome[genome_pos + 1]
+            input_node: int = genome[genome_pos]
+            input_pin: int = genome[genome_pos + 1]
             input_connections.append((input_node, input_pin))
             genome_pos += 2
             
         components.append((func_type, input_connections))
     
     # Parse output connections
-    output_connections = []
-    for i in range(num_outputs):
-        output_node = genome[genome_pos]
-        output_pin = genome[genome_pos + 1]
+    output_connections: List[Tuple[int, int]] = []
+    for _ in range(num_outputs):
+        output_node: int = genome[genome_pos]
+        output_pin: int = genome[genome_pos + 1]
         output_connections.append((output_node, output_pin))
         genome_pos += 2
     
     # Cache the parsed result
-    parsed_data = {
+    parsed_data: Dict[str, Any] = {
         'components': components,
         'output_connections': output_connections,
         'tech_ids_used': tech_ids_used
@@ -108,22 +110,22 @@ def parse_genome(circuit, tech_pool):
     circuit._parsed_genome = parsed_data
     return parsed_data
 
-def generate_truth_table(inputs):
+def generate_truth_table(inputs: int) -> List[Tuple[int, ...]]:
     """Generate all possible input combinations for n inputs"""
     return list(itertools.product([0, 1], repeat=inputs))
 
-def evaluate_primitive(primitive_id, inputs):
+def evaluate_primitive(primitive_id: int, inputs: List[int]) -> List[int]:
     """Evaluate a primitive function with given inputs"""
     truth_table = PRIMITIVES[primitive_id]['truth_table']
-    input_tuple = tuple(inputs)
+    input_tuple: Tuple[int, ...] = tuple(inputs)
     if input_tuple in truth_table:
         return list(truth_table[input_tuple])
     raise ValueError(f"Invalid inputs {inputs} for primitive {primitive_id}")
 
-def evaluate_technology(tech_id, inputs, tech_pool):
+def evaluate_technology(tech_id: int, inputs: List[int], tech_pool: TechnologyPool) -> List[int]:
     """Evaluate a technology with given inputs"""
     if tech_id in tech_pool.technologies:
-        circuit = tech_pool.technologies[tech_id]
+        circuit: Circuit = tech_pool.technologies[tech_id]
     elif tech_id in tech_pool.archived:
         circuit = tech_pool.archived[tech_id]
     else:
@@ -134,23 +136,23 @@ def evaluate_technology(tech_id, inputs, tech_pool):
         return evaluate_primitive(0, inputs)
     
     # For complex circuits, use stored truth table
-    input_tuple = tuple(inputs)
-    if input_tuple in circuit.truth_table:
+    input_tuple: Tuple[int, ...] = tuple(inputs)
+    if circuit.truth_table and input_tuple in circuit.truth_table:
         return list(circuit.truth_table[input_tuple])
     raise ValueError(f"Invalid inputs {inputs} for technology {tech_id}")
 
-def evaluate_circuit(circuit, input_values, tech_pool):
+def evaluate_circuit(circuit: Circuit, input_values: Tuple[int, ...], tech_pool: TechnologyPool) -> List[int]:
     """Evaluate a circuit with given input values"""
-    num_inputs = circuit.num_inputs
+    num_inputs: int = circuit.num_inputs
     
     # Get parsed genome data
-    parsed_data = parse_genome(circuit, tech_pool)
-    components = parsed_data['components']
-    output_connections = parsed_data['output_connections']
+    parsed_data: Dict[str, Any] = parse_genome(circuit, tech_pool)
+    components: List[Tuple[int, List[Tuple[int, int]]]] = parsed_data['components']
+    output_connections: List[Tuple[int, int]] = parsed_data['output_connections']
     
     # Evaluate circuit
     # Store outputs as lists to support multi-output components
-    node_values = {}
+    node_values: Dict[int, List[int]] = {}
     
     # Set input values (inputs are single-output)
     for i in range(num_inputs):
@@ -158,16 +160,16 @@ def evaluate_circuit(circuit, input_values, tech_pool):
     
     # Evaluate each component
     for comp_idx, (func_type, input_connections) in enumerate(components):
-        node_id = num_inputs + comp_idx
+        node_id: int = num_inputs + comp_idx
         
         # Get input values from specified pins
-        input_vals = []
+        input_vals: List[int] = []
         for input_node, input_pin in input_connections:
             input_vals.append(node_values[input_node][input_pin])
         
         # Evaluate component
         if func_type in PRIMITIVES:
-            result = evaluate_primitive(func_type, input_vals)
+            result: List[int] = evaluate_primitive(func_type, input_vals)
         else:
             result = evaluate_technology(func_type, input_vals, tech_pool)
         
@@ -175,61 +177,67 @@ def evaluate_circuit(circuit, input_values, tech_pool):
         node_values[node_id] = result
     
     # Get circuit outputs from specified pins
-    output_values = []
+    output_values: List[int] = []
     for output_node, output_pin in output_connections:
         output_values.append(node_values[output_node][output_pin])
     
     return output_values
 
-def generate_circuit_truth_table(circuit, tech_pool):
+def generate_circuit_truth_table(circuit: Circuit, tech_pool: TechnologyPool) -> Optional[Dict[Tuple[int, ...], Tuple[int, ...]]]:
     """Generate complete truth table for a circuit"""
-    truth_table = {}
-    input_combinations = generate_truth_table(circuit.num_inputs)
+    truth_table: Dict[Tuple[int, ...], Tuple[int, ...]] = {}
+    input_combinations: List[Tuple[int, ...]] = generate_truth_table(circuit.num_inputs)
     
     for input_combo in input_combinations:
         try:
-            outputs = evaluate_circuit(circuit, input_combo, tech_pool)
+            outputs: List[int] = evaluate_circuit(circuit, input_combo, tech_pool)
             truth_table[input_combo] = tuple(outputs)
-        except Exception as e:
+        except Exception:
             # If evaluation fails, this is an invalid circuit
             return None
     
     return truth_table
 
-def calculate_circuit_cost(circuit, tech_pool):
+def calculate_circuit_cost(circuit: Circuit, tech_pool: TechnologyPool) -> Union[int, float]:
     """Calculate total primitive cost of a circuit recursively"""
     if circuit.tech_id == 0:  # NAND primitive
         return 1
     
-    total_cost = 0
+    total_cost: int = 0
     
     # Get parsed genome data
-    parsed_data = parse_genome(circuit, tech_pool)
-    components = parsed_data['components']
+    parsed_data: Dict[str, Any] = parse_genome(circuit, tech_pool)
+    components: List[Tuple[int, List[Tuple[int, int]]]] = parsed_data['components']
     
     # Calculate cost for each component
-    for func_type, input_connections in components:
+    for func_type, _ in components:
         if func_type in PRIMITIVES:
             total_cost += PRIMITIVES[func_type]['cost']
         else:
             # Recursive cost calculation
             if func_type in tech_pool.technologies:
-                sub_circuit = tech_pool.technologies[func_type]
-                total_cost += calculate_circuit_cost(sub_circuit, tech_pool)
+                sub_circuit: Circuit = tech_pool.technologies[func_type]
+                cost_result = calculate_circuit_cost(sub_circuit, tech_pool)
+                if isinstance(cost_result, float) and cost_result == float('inf'):
+                    return float('inf')
+                total_cost += cost_result
             elif func_type in tech_pool.archived:
                 sub_circuit = tech_pool.archived[func_type]
-                total_cost += calculate_circuit_cost(sub_circuit, tech_pool)
+                cost_result = calculate_circuit_cost(sub_circuit, tech_pool)
+                if isinstance(cost_result, float) and cost_result == float('inf'):
+                    return float('inf')
+                total_cost += cost_result
             else:
                 # Technology not found in active or archived pool
                 return float('inf')
     
     return total_cost
 
-def mutate_circuit(circuit, tech_pool, num_mutations=MUTATION_CONNECTIONS):
+def mutate_circuit(circuit: Circuit, tech_pool: TechnologyPool, num_mutations: int = MUTATION_CONNECTIONS) -> Circuit:
     """Mutate a circuit by changing random connections according to CGP rules"""
     # Create a copy of the genome
-    mutated_genome = circuit.genome.copy()
-    num_components = 0
+    mutated_genome: List[int] = circuit.genome.copy()
+    num_components: int = 0
     
     # Parse genome to understand structure
     genome_pos = 0
@@ -334,11 +342,11 @@ def mutate_circuit(circuit, tech_pool, num_mutations=MUTATION_CONNECTIONS):
     # Create new circuit with mutated genome
     return Circuit(mutated_genome, circuit.num_inputs, circuit.num_outputs)
 
-def generate_random_circuit(tech_pool, io_distribution):
+def generate_random_circuit(tech_pool: TechnologyPool, io_distribution: Dict[Tuple[int, int], float]) -> Circuit:
     """Generate a random circuit using CGP methodology"""
     # Select input/output configuration based on target function distribution
-    io_options = list(io_distribution.keys())
-    io_weights = list(io_distribution.values())
+    io_options: List[Tuple[int, int]] = list(io_distribution.keys())
+    io_weights: List[float] = list(io_distribution.values())
     
     # Weighted random selection
     total_weight = sum(io_weights)
@@ -408,13 +416,13 @@ def generate_random_circuit(tech_pool, io_distribution):
     
     return Circuit(genome, num_inputs, num_outputs)
 
-def calculate_match_percentage(circuit_truth_table, target_truth_table):
+def calculate_match_percentage(circuit_truth_table: Dict[Tuple[int, ...], Tuple[int, ...]], target_truth_table: Dict[Tuple[int, ...], Tuple[int, ...]]) -> float:
     """Calculate percentage match between circuit and target truth tables"""
     if len(circuit_truth_table) != len(target_truth_table):
         return 0.0
     
-    matches = 0
-    total = len(target_truth_table)
+    matches: int = 0
+    total: int = len(target_truth_table)
     
     # Both truth tables are now dictionaries, so we can directly compare
     for target_inputs, target_outputs in target_truth_table.items():
@@ -424,28 +432,28 @@ def calculate_match_percentage(circuit_truth_table, target_truth_table):
     
     return matches / total if total > 0 else 0.0
 
-def evaluate_circuit_progressive(circuit, target_truth_table, tech_pool, num_samples=LAZY_EVAL_SAMPLES):
+def evaluate_circuit_progressive(circuit: Circuit, target_truth_table: Dict[Tuple[int, ...], Tuple[int, ...]], tech_pool: TechnologyPool, num_samples: int = LAZY_EVAL_SAMPLES) -> Tuple[float, Optional[Dict[Tuple[int, ...], Tuple[int, ...]]]]:
     """Progressively evaluate circuit against target function with early termination"""
-    target_inputs_list = list(target_truth_table.keys())
+    target_inputs_list: List[Tuple[int, ...]] = list(target_truth_table.keys())
     
     # If we have fewer samples than requested, use all
-    actual_samples = min(num_samples, len(target_inputs_list))
+    actual_samples: int = min(num_samples, len(target_inputs_list))
     
     # Randomly sample input combinations
-    sampled_inputs = random.sample(target_inputs_list, actual_samples)
+    sampled_inputs: List[Tuple[int, ...]] = random.sample(target_inputs_list, actual_samples)
     
-    matches = 0
-    evaluated_pairs = {}
+    matches: int = 0
+    evaluated_pairs: Dict[Tuple[int, ...], Tuple[int, ...]] = {}
     
     for input_combo in sampled_inputs:
         try:
             # Evaluate circuit for this input combination
-            outputs = evaluate_circuit(circuit, input_combo, tech_pool)
-            circuit_outputs = tuple(outputs)
+            outputs: List[int] = evaluate_circuit(circuit, input_combo, tech_pool)
+            circuit_outputs: Tuple[int, ...] = tuple(outputs)
             evaluated_pairs[input_combo] = circuit_outputs
             
             # Check if it matches target
-            target_outputs = target_truth_table[input_combo]
+            target_outputs: Tuple[int, ...] = target_truth_table[input_combo]
             if circuit_outputs == target_outputs:
                 matches += 1
                 
@@ -454,32 +462,32 @@ def evaluate_circuit_progressive(circuit, target_truth_table, tech_pool, num_sam
             return 0.0, None
     
     # Calculate match percentage from sample
-    sample_match_percentage = matches / actual_samples if actual_samples > 0 else 0.0
+    sample_match_percentage: float = matches / actual_samples if actual_samples > 0 else 0.0
     
     # Return early if below threshold
     if sample_match_percentage < MATCH_THRESHOLD:
         return sample_match_percentage, None
     
     # If sample looks promising, generate full truth table
-    full_truth_table = generate_circuit_truth_table(circuit, tech_pool)
+    full_truth_table: Optional[Dict[Tuple[int, ...], Tuple[int, ...]]] = generate_circuit_truth_table(circuit, tech_pool)
     if full_truth_table is None:
         return 0.0, None
     
     # Calculate actual match percentage
-    full_match_percentage = calculate_match_percentage(full_truth_table, target_truth_table)
+    full_match_percentage: float = calculate_match_percentage(full_truth_table, target_truth_table)
     
     return full_match_percentage, full_truth_table
 
-def update_technology_costs(tech_pool, updated_tech_id):
+def update_technology_costs(tech_pool: TechnologyPool, updated_tech_id: int) -> None:
     """Update costs of all technologies that might use the updated technology"""
     for tech_id, circuit in tech_pool.technologies.items():
         if tech_id != updated_tech_id:
             circuit.cost = calculate_circuit_cost(circuit, tech_pool)
 
-def can_replace_technology(old_tech_id, new_tech_id, tech_pool):
+def can_replace_technology(old_tech_id: int, new_tech_id: int, tech_pool: TechnologyPool) -> bool:
     """Check if old technology can be replaced by new technology in all dependent circuits"""
-    old_circuit = tech_pool.technologies[old_tech_id]
-    new_circuit = tech_pool.technologies[new_tech_id]
+    old_circuit: Circuit = tech_pool.technologies[old_tech_id]
+    new_circuit: Circuit = tech_pool.technologies[new_tech_id]
     
     # Must have same number of outputs to be replaceable
     if old_circuit.num_outputs != new_circuit.num_outputs:
@@ -591,11 +599,11 @@ def is_technology_used(tech_id, tech_pool):
                 return True
     return False
 
-def initialize_logs():
+def initialize_logs() -> Tuple[str, str]:
     """Initialize log files for tracking evolution progress"""
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    csv_filename = f"evolution_log_{timestamp}.csv"
-    tech_filename = f"target_functions_log_{timestamp}.txt"
+    timestamp: str = datetime.now().strftime("%Y%m%d_%H%M%S")
+    csv_filename: str = f"evolution_log_{timestamp}.csv"
+    tech_filename: str = f"target_functions_log_{timestamp}.txt"
     
     # Create CSV header with all target functions
     csv_header = ['generation', 'tech_pool_size', 'archived_pool_size']
@@ -607,7 +615,7 @@ def initialize_logs():
     
     return csv_filename, tech_filename
 
-def write_tech_log_header(tech_filename):
+def write_tech_log_header(tech_filename: str) -> None:
     """Write gate encoding scheme at the top of tech log file"""
     with open(tech_filename, 'w') as f:
         f.write("GATE INTEGER ENCODING SCHEME\n")
@@ -619,7 +627,7 @@ def write_tech_log_header(tech_filename):
         f.write("  Tech IDs start from 1 and increment for each new technology added to the pool\n")
         f.write("\n" + "="*60 + "\n\n")
 
-def log_generation_data(csv_filename, generation, tech_pool):
+def log_generation_data(csv_filename: str, generation: int, tech_pool: TechnologyPool) -> None:
     """Log current generation data to CSV file"""
     row_data = [generation, len(tech_pool.technologies), len(tech_pool.archived)]
     
@@ -691,10 +699,44 @@ def log_final_target_functions(tech_filename, tech_pool):
                 f.write("  No technologies developed\n")
             f.write("\n")
 
-def main():
+def generate_candidate_circuit_worker(args):
+    """Worker function for multiprocessing that takes serialized arguments"""
+    tech_pool, io_distribution = args
+    return generate_candidate_circuit(tech_pool, io_distribution)
+
+def generate_candidate_circuit(tech_pool: TechnologyPool, io_distribution: Dict[Tuple[int, int], float]):
+    circuit = generate_random_circuit(tech_pool, io_distribution)
+    
+    # Use progressive evaluation to find best match
+    best_match_func = None
+    best_match_percentage = 0.0
+    best_truth_table = None
+    
+    # Test against target functions with lazy evaluation
+    for func_name, func_data in TARGET_FUNCTIONS.items():
+        if (func_data['inputs'], func_data['outputs']) == (circuit.num_inputs, circuit.num_outputs):
+            match_percentage, truth_table = evaluate_circuit_progressive(
+                circuit, func_data['truth_table'], tech_pool, LAZY_EVAL_SAMPLES
+            )
+            
+            if match_percentage > best_match_percentage:
+                best_match_percentage = match_percentage
+                best_match_func = func_name
+                best_truth_table = truth_table
+
+    if best_match_func and best_match_percentage >= MATCH_THRESHOLD and best_truth_table is not None:
+        circuit.truth_table = best_truth_table
+        circuit.cost = calculate_circuit_cost(circuit, tech_pool)
+        circuit.best_match_func = best_match_func
+        circuit.best_match_percentage = best_match_percentage
+        return circuit, best_match_func, best_match_percentage, best_truth_table
+
+    return None, None, 0.0, None
+
+def main(num_generations: int = GENERATIONS) -> None:
     print("Starting Digital Circuit Evolution with Genetic Algorithm (Multi-Output Fix + GA)")
     print(f"Target functions: {len(TARGET_FUNCTIONS)}")
-    print(f"Generations: {GENERATIONS}")
+    print(f"Generations: {num_generations}")
     print(f"Batch size: {BATCH_SIZE}")
     print(f"Mutation enabled: {ENABLE_MUTATION}")
     if ENABLE_MUTATION:
@@ -703,55 +745,32 @@ def main():
     print("-" * 50)
     
     # Initialize
-    tech_pool = TechnologyPool()
-    io_distribution = get_io_distribution()
-    start_time = time.time()
+    tech_pool: TechnologyPool = TechnologyPool()
+    io_distribution: Dict[Tuple[int, int], float] = get_io_distribution()
+    start_time: float = time.time()
     
     # Initialize logging
+    csv_filename: str
+    tech_filename: str
     csv_filename, tech_filename = initialize_logs()
     write_tech_log_header(tech_filename)
     print(f"Logging to: {csv_filename} and {tech_filename}")
     
-    matched_functions = set()
+    matched_functions: Set[str] = set()
     
-    for generation in range(GENERATIONS):
-        # Generate batch of circuits
-        circuits = []
-        for _ in range(BATCH_SIZE):
-            circuit = generate_random_circuit(tech_pool, io_distribution)
-            
-            # Use progressive evaluation to find best match
-            best_match_func = None
-            best_match_percentage = 0.0
-            best_truth_table = None
-            
-            # Test against target functions with lazy evaluation
-            for func_name, func_data in TARGET_FUNCTIONS.items():
-                if (func_data['inputs'], func_data['outputs']) == (circuit.num_inputs, circuit.num_outputs):
-                    match_percentage, truth_table = evaluate_circuit_progressive(
-                        circuit, func_data['truth_table'], tech_pool, LAZY_EVAL_SAMPLES
-                    )
+    for generation in range(num_generations):
+        with ProcessPoolExecutor(max_workers=16) as pool:
+            # Create argument tuples for each worker process
+            args_list = [(tech_pool, io_distribution) for _ in range(BATCH_SIZE)]
+            results = [pool.submit(generate_candidate_circuit_worker, args) for args in args_list]
+            for future in as_completed(results):
+                circuit, best_match_func, best_match_percentage, _ = future.result()
+                if circuit is None:
+                    continue
+
+                if not best_match_func or best_match_percentage < MATCH_THRESHOLD:
+                    continue
                     
-                    if match_percentage > best_match_percentage:
-                        best_match_percentage = match_percentage
-                        best_match_func = func_name
-                        best_truth_table = truth_table
-            
-            # Only add circuit to evaluation list if it passes lazy evaluation
-            if best_match_func and best_match_percentage >= MATCH_THRESHOLD and best_truth_table is not None:
-                circuit.truth_table = best_truth_table
-                circuit.cost = calculate_circuit_cost(circuit, tech_pool)
-                circuit.best_match_func = best_match_func
-                circuit.best_match_percentage = best_match_percentage
-                circuits.append(circuit)
-        
-        # Process circuits that passed lazy evaluation
-        for circuit in circuits:
-            best_match_func = circuit.best_match_func
-            best_match_percentage = circuit.best_match_percentage
-            
-            # Add to tech pool if worthy
-            if best_match_func and best_match_percentage >= MATCH_THRESHOLD:
                 current_best = tech_pool.best_matches.get(best_match_func, (0.0, None))
                 current_percentage, current_tech_id = current_best
                 
@@ -768,43 +787,45 @@ def main():
                         should_replace = True
                 elif current_tech_id is None:
                     should_add = True
+
+                if not should_add:
+                    continue
                 
-                if should_add:
-                    # Add to tech pool
-                    circuit.tech_id = tech_pool.next_id
-                    tech_pool.technologies[circuit.tech_id] = circuit
-                    tech_pool.best_matches[best_match_func] = (best_match_percentage, circuit.tech_id)
-                    tech_pool.next_id += 1
+                # Add to tech pool
+                circuit.tech_id = tech_pool.next_id
+                tech_pool.technologies[circuit.tech_id] = circuit
+                tech_pool.best_matches[best_match_func] = (best_match_percentage, circuit.tech_id)
+                tech_pool.next_id += 1
+                
+                # Track technology history
+                if best_match_func not in tech_pool.function_history:
+                    tech_pool.function_history[best_match_func] = []
+                tech_pool.function_history[best_match_func].append((circuit.tech_id, circuit.cost, generation, best_match_percentage))
+                
+                # Log new technology to file
+                append_technology_to_log(tech_filename, best_match_func, circuit, generation, best_match_percentage)
+                
+                # Check for 100% match
+                if best_match_percentage == 1.0 and best_match_func not in matched_functions:
+                    print(f"🎯 NEW 100% MATCH! Function: {best_match_func} (Tech #{circuit.tech_id})")
+                    matched_functions.add(best_match_func)
+                
+                # Handle replacement
+                if should_replace and current_tech_id is not None:
+                    old_circuit = tech_pool.technologies[current_tech_id]
                     
-                    # Track technology history
-                    if best_match_func not in tech_pool.function_history:
-                        tech_pool.function_history[best_match_func] = []
-                    tech_pool.function_history[best_match_func].append((circuit.tech_id, circuit.cost, generation, best_match_percentage))
-                    
-                    # Log new technology to file
-                    append_technology_to_log(tech_filename, best_match_func, circuit, generation, best_match_percentage)
-                    
-                    # Check for 100% match
-                    if best_match_percentage == 1.0 and best_match_func not in matched_functions:
-                        print(f"🎯 NEW 100% MATCH! Function: {best_match_func} (Tech #{circuit.tech_id})")
-                        matched_functions.add(best_match_func)
-                    
-                    # Handle replacement
-                    if should_replace and current_tech_id is not None:
-                        old_circuit = tech_pool.technologies[current_tech_id]
+                    # Try to replace old technology in all circuits that use it
+                    if can_replace_technology(current_tech_id, circuit.tech_id, tech_pool):
+                        # This replaces the technology in all dependent circuits
+                        replace_technology_in_pool(current_tech_id, circuit.tech_id, tech_pool)
                         
-                        # Try to replace old technology in all circuits that use it
-                        if can_replace_technology(current_tech_id, circuit.tech_id, tech_pool):
-                            # This replaces the technology in all dependent circuits
-                            replace_technology_in_pool(current_tech_id, circuit.tech_id, tech_pool)
-                            
-                            # Now check again if the old technology is still used
-                            # (it might still be used if replacement wasn't beneficial in some circuits)
-                            if not is_technology_used(current_tech_id, tech_pool):
-                                tech_pool.archived[current_tech_id] = old_circuit
-                                del tech_pool.technologies[current_tech_id]
-                        # If can_replace_technology returns false, the old technology stays in the pool
-                        # because at least one circuit still needs it
+                        # Now check again if the old technology is still used
+                        # (it might still be used if replacement wasn't beneficial in some circuits)
+                        if not is_technology_used(current_tech_id, tech_pool):
+                            tech_pool.archived[current_tech_id] = old_circuit
+                            del tech_pool.technologies[current_tech_id]
+                    # If can_replace_technology returns false, the old technology stays in the pool
+                    # because at least one circuit still needs it
         
         # Mutation phase - mutate all technologies below 100% match
         if ENABLE_MUTATION and len(tech_pool.technologies) > 0:
@@ -910,7 +931,7 @@ def main():
                   f"Runtime: {runtime:.1f}s")
     
     # Final logging
-    log_generation_data(csv_filename, GENERATIONS, tech_pool)
+    log_generation_data(csv_filename, num_generations, tech_pool)
     log_final_target_functions(tech_filename, tech_pool)
     
     # Final summary
